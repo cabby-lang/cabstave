@@ -1,0 +1,1151 @@
+// cabstave.cby -- CabStave: learning to read music on the guitar, by
+// playing along. In Cabby, on the desktop and on a phone, in the suite's
+// look.
+//
+// A course of lessons, simple to harder: the open strings, first
+// position's notes, rhythms, intervals, keys, then real tunes. Each lesson
+// makes a new exercise every time (only its notes, lengths and leaps), so
+// it's read, not remembered. The music scrolls past a line at the tempo,
+// after a bar's count-in (its first notes waiting at the line, to be
+// read), with a click; CabStave listens through the microphone and marks
+// each note as it passes: right, early or late, the wrong note, or
+// missed. A lesson's best score is kept, and the next one to do is the
+// first not yet passed (80 or more).
+//
+//	Space           start, or stop
+//	Up, Down        the tempo faster or slower
+//	N               a new exercise
+//	H               hear it
+//	Left, Right     back and forth through it, once it's done
+//	Enter           (the lessons) the next lesson
+//	Escape          back to the lessons (a phone's Back)
+//
+// Its settings are kept (settings "cabstave"): each lesson's best, tempo
+// and names shown or not, the count-in, and the microphone's lag.
+
+use gui
+use sound
+use settings
+use directories
+use files
+use shell
+use math
+use time
+use look
+use local music
+use local sounds
+use local glyphs
+
+const int TOP_H = 64            // the top card
+const int ROW_H = 64            // a lesson's row
+const double PASS = 80.0
+
+struct zone {
+	double X
+	double Y
+	double W
+	double H
+	str What
+	int N
+}
+
+// a lesson's name, for its settings: "the-g-string"
+str slug const str &Title {
+	return Title.lower.replace(" ", "-").replace(",", "").replace ":", ""
+}
+
+object stave : gui.window {
+	gui.canvas C
+	list zone Zones
+	double S = 1.0               // how much bigger everything is (a phone's: more)
+	bool Phone
+	bool Tells                   // $CABSTAVE_TELL: what it hears and marks, printed (for its tests)
+	str Page = "lessons"         // or "play"
+	list lesson Lessons
+	int At                       // the lesson open
+	double ListScroll
+	str LastTold
+
+	// ---- the exercise
+	tune Ex
+	long Seed = 1
+	int Tempo = 60
+	bool Names = true
+	int CountBars = 1
+	int Adjust                   // ms taken off when each note was heard (the microphone's lag)
+
+	// ---- playing along
+	str State = "idle"           // "counting", "playing", "done"
+	moment Started
+	sound.track Track
+	bool HasTrack
+	int Made
+	sound.recording Mic
+	bool Listening
+	list sounded Heard
+	list int Marks
+	int Score
+	double Review                // (done: where it's looked at, in crotchets)
+	// (listening: the last note heard, and a pluck's start)
+	int PrevKey = -1
+	int Steady
+	int LastKey = -1
+	list double Levels
+	bool Armed
+	double ArmedAt = -100.0
+	double QuietFor
+	int HeardNow = -1            // the note heard now (shown)
+
+	void build {
+		set_title "CabStave"
+		set_size 960, 640
+		set_background "transparent"
+		if !look.cards {
+			set_margin 0
+		}
+		Phone = gui.one_window || shell.has("CABSTAVE_PHONE")
+		if Phone && !gui.one_window {
+			set_size 412, 860
+		}
+		Tells = shell.has "CABSTAVE_TELL"
+		Lessons = lessons
+		CountBars = settings.number "cabstave", "count-in", 1
+		CountBars = CountBars < 1 ? 1 : (CountBars > 2 ? 2 : CountBars)
+		Adjust = settings.number "cabstave", "adjust", 0
+		if shell.has "CABSTAVE_SEED" {
+			str Sd = shell.get "CABSTAVE_SEED"
+			Seed = Sd.to_long
+		} else {
+			Seed = (long)time.now / 1000000
+		}
+		C = add_canvas 0, 0
+		C.on_draw draw
+		C.on_click clicked
+		C.on_wheel wheeled
+		C.on_pan panned
+		C.set_description "CabStave: reading music on the guitar, by playing along"
+		on_key typed
+		every time.milliseconds(20), tick
+		if shell.has "CABSTAVE_LESSON" {
+			str L = shell.get "CABSTAVE_LESSON"
+			open_lesson L.to_int
+		}
+	}
+
+	// ---- lessons
+
+	int best_of int I {
+		return settings.number "cabstave", "best-" + slug(Lessons[I].Title), -1
+	}
+
+	// the next to do: the first not passed yet
+	int next_lesson {
+		for I in Lessons.length {
+			if (double)best_of((int)I) < PASS {
+				return (int)I
+			}
+		}
+		return (int)Lessons.length - 1
+	}
+
+	void open_lesson int I {
+		if I < 0 || I >= (int)Lessons.length {
+			return
+		}
+		stop_playing
+		At = I
+		Page = "play"
+		Tempo = settings.number "cabstave", "tempo-" + slug(Lessons[I].Title), Lessons[I].Tempo
+		if shell.has "CABSTAVE_TEMPO" {
+			str Tp = shell.get "CABSTAVE_TEMPO"
+			Tempo = Tp.to_int
+		}
+		Names = settings.yes "cabstave", "names-" + slug(Lessons[I].Title), Lessons[I].Names
+		fresh_exercise false
+		tell "lesson " + I.text + " " + Lessons[I].Title
+	}
+
+	// a new exercise (or the same again)
+	void fresh_exercise bool New {
+		if New {
+			Seed++
+		}
+		Ex = exercise Lessons[At], Seed
+		State = "idle"
+		Heard.clear
+		Marks.clear
+		Review = 0.0
+		tell "exercise " + tune_text(Ex)
+		C.redraw
+	}
+
+	// ---- time
+
+	// a crotchet's seconds, at the tempo (a beat a click: a crotchet, or 6/8's quaver)
+	double beat_s const {
+		return 60.0 / (double)Tempo / click_beats(Ex)
+	}
+
+	double lead_s const {
+		return (double)(CountBars * Ex.Per) * click_beats(Ex) * beat_s
+	}
+
+	// seconds since the exercise's first beat (in the count-in: less than 0)
+	double now_s {
+		if State == "idle" {
+			return -lead_s
+		}
+		return time.since(Started).seconds - lead_s
+	}
+
+	// ---- playing along
+
+	void start_playing {
+		stop_playing
+		Heard.clear
+		Marks.clear
+		Review = 0.0
+		PrevKey = -1
+		LastKey = -1
+		Steady = 0
+		Armed = false
+		ArmedAt = -100.0
+		Levels.clear
+		str Folder = directories.save_folder "cabstave"
+		Made++
+		str Path = Folder + "/clicks-" + (Made % 2).text + ".wav"
+		if make_sound Path, Ex, beat_s, CountBars, true, true, false {
+			if HasTrack {
+				Track.stop
+			}
+			Track = sound.load Path
+			HasTrack = true
+			Track.play
+		}
+		Mic = sound.record
+		Mic.keep_only 2.0
+		Listening = true
+		Started = time.now
+		State = "counting"
+		tell "started " + Tempo.text
+		C.redraw
+	}
+
+	void stop_playing {
+		if HasTrack {
+			Track.stop
+		}
+		if Listening {
+			Mic.stop
+			Listening = false
+		}
+		if State == "counting" || State == "playing" {
+			State = "idle"
+		}
+		HeardNow = -1
+	}
+
+	// the end: marked, and its best kept
+	void finish {
+		stop_playing
+		Marks = mark Ex, Heard, beat_s, 1.0e9
+		Score = score_of Ex, Marks
+		State = "done"
+		Review = 0.0
+		str Key = "best-" + slug(Lessons[At].Title)
+		if Score > settings.number("cabstave", Key, -1) {
+			settings.set "cabstave", Key, Score.text
+		}
+		tell "score " + Score.text + " right " + count_of(RIGHT).text + " off " + (count_of(EARLY) + count_of(LATE)).text + " wrong " + count_of(WRONG).text + " missed " + count_of(MISSED).text
+		C.redraw
+	}
+
+	int count_of int What {
+		int N = 0
+		for M in Marks {
+			if M == What {
+				N++
+			}
+		}
+		return N
+	}
+
+	void tick {
+		if State == "counting" || State == "playing" {
+			double Now = now_s
+			if State == "counting" && Now >= 0.0 {
+				State = "playing"
+			}
+			listen Now
+			Marks = mark Ex, Heard, beat_s, Now
+			if Now > tune_beats(Ex) * beat_s + 0.6 {
+				finish
+				return
+			}
+			C.redraw
+		}
+	}
+
+	// what the microphone hears now: a note, when it's steady (heard twice
+	// running), taken as begun where the sound last got suddenly louder (a
+	// pluck), or as it was first heard; the same note again only after a
+	// new pluck
+	void listen double Now {
+		if !Listening {
+			return
+		}
+		double T = Now - (double)Adjust / 1000.0
+		double P = Mic.pitch
+		double Level = Mic.level
+		int Key = -1
+		if P > 60.0 && P < 1500.0 && Mic.clarity > 0.8 {
+			Key = (int)floor(69.0 + 12.0 * log2(P / 440.0) + 0.5)
+		}
+		// (a pluck: louder, suddenly, than the quietest since the last one)
+		double Least = 1.0
+		for L in Levels {
+			Least = L < Least ? L : Least
+		}
+		if Levels.length > 0 && Level > 0.02 && Level > Least * 1.8 && T - ArmedAt > 0.08 {
+			Armed = true
+			ArmedAt = T
+			// (what came before the pluck forgotten: only a new one, louder again, is another)
+			Levels.clear
+		}
+		Levels.add Level
+		if Levels.length > 5 {
+			Levels.remove_at 0
+		}
+		// (quiet a while: the next note's a new one, even if it's the same)
+		if Level < 0.01 {
+			QuietFor += 0.02
+			if QuietFor > 0.15 {
+				LastKey = -1
+			}
+		} else {
+			QuietFor = 0.0
+		}
+		Steady = Key >= 0 && Key == PrevKey ? Steady + 1 : 1
+		PrevKey = Key
+		bool Fresh = Armed && T - ArmedAt < 0.2
+		if Key >= 0 && Steady >= 2 && (Key != LastKey || Fresh) {
+			int Last = (int)Heard.length - 1
+			if Last >= 0 && T - Heard[Last].At < 0.25 && (!Fresh || abs(Key - Heard[Last].Key) == 12) {
+				// (a pluck's first moment can sound an octave out: the note
+				// it settles on, just after, is the one played)
+				Heard[Last].Key = Key
+				tell "heard " + key_said(Key) + " at " + ms_said(Heard[Last].At) + " (settled)"
+			} else {
+				double When = Fresh ? ArmedAt : T - 0.06
+				Heard.add sounded{.At = When, .Key = Key}
+				tell "heard " + key_said(Key) + " at " + ms_said(When)
+			}
+			LastKey = Key
+			Armed = false
+		}
+		HeardNow = Key >= 0 && Steady >= 2 ? Key : (Level < 0.01 ? -1 : HeardNow)
+	}
+
+	str ms_said double Seconds {
+		return ((int)floor(Seconds * 1000.0 + 0.5)).text + " ms"
+	}
+
+	// (each thing told once, as it changes: for the tests)
+	void tell const str &Said {
+		if Tells && Said != LastTold {
+			println Said
+			LastTold = Said.copy
+		}
+	}
+
+	// plays the exercise (and the count-in), on a plucked string, to hear
+	// how it goes
+	void hear_it {
+		stop_playing
+		str Folder = directories.save_folder "cabstave"
+		Made++
+		str Path = Folder + "/tune-" + (Made % 2).text + ".wav"
+		if make_sound Path, Ex, beat_s, CountBars, true, false, true {
+			if HasTrack {
+				Track.stop
+			}
+			Track = sound.load Path
+			HasTrack = true
+			Track.play
+			tell "hearing it"
+		}
+	}
+
+	void set_tempo int To {
+		Tempo = To < 30 ? 30 : (To > 240 ? 240 : To)
+		settings.set "cabstave", "tempo-" + slug(Lessons[At].Title), Tempo.text
+		if State == "counting" || State == "playing" {
+			stop_playing
+		}
+		C.redraw
+	}
+
+	// ---- drawing
+
+	void zone_add double X, double Y, double W, double H, const str &What, int N {
+		Zones.add zone{.X = X, .Y = Y, .W = W, .H = H, .What = What.copy, .N = N}
+	}
+
+	str font const str &Face, int Points {
+		return Face + " " + ((int)((double)Points * S + 0.5)).text
+	}
+
+	void draw {
+		Zones.clear
+		C.fill_with look.window_fill
+		S = Phone ? 1.35 : 1.0
+		if Page == "lessons" {
+			draw_lessons
+		} else {
+			draw_play
+		}
+	}
+
+	// a button: words in a rounded box, a zone; its width
+	double button double X, double Y, const str &Words, const str &What, int N, bool On {
+		C.set_font font("Sans Bold", 13)
+		double Wd = C.text_width(Words) + 28.0 * S
+		double Bh = 36.0 * S
+		C.set_color On ? ACCENT.copy : FIELD.copy
+		C.fill_round_rectangle X, Y, Wd, Bh, look.control_radius
+		C.set_color On ? ON_ACCENT.copy : TEXT.copy
+		C.write X + 14.0 * S, Y + (Bh - 17.0 * S) / 2.0, Words
+		zone_add X, Y, Wd, Bh, What, N
+		return Wd
+	}
+
+	double button_width const str &Words {
+		C.set_font font("Sans Bold", 13)
+		return C.text_width(Words) + 28.0 * S
+	}
+
+	str stars_said int Score {
+		int N = Score < 0 ? 0 : stars_for(Score)
+		str Out
+		for I in 3 {
+			Out += (int)I < N ? "★" : "☆"
+		}
+		return Out
+	}
+
+	// ---- the lessons' page
+
+	void draw_lessons {
+		double W = (double)C.width
+		double H = (double)C.height
+		double G = look.gap
+		double Th = (double)TOP_H * S + (Phone ? 44.0 * S : 0.0)
+		look.card_at C, 0.0, 0.0, W, Th
+		C.set_font font("Sans Bold", 18)
+		C.set_color TEXT
+		C.write 16.0 * S, 12.0 * S, "CabStave"
+		C.set_font font("Sans", 12)
+		C.set_color SUBTEXT
+		C.write 16.0 * S, 36.0 * S, "Reading music on the guitar"
+		int Next = next_lesson
+		str Go = "Continue: " + Lessons[Next].Title
+		double Gw = button_width Go
+		double Gx = Phone ? 16.0 * S : W - Gw - 16.0 * S
+		double Gy = Phone ? 58.0 * S : 14.0 * S
+		button Gx, Gy, Go, "open", Next, true
+		// the microphone's lag, taken off when each note was heard
+		if !Phone {
+			str Adj = "Microphone's lag: " + Adjust.text + " ms"
+			C.set_font font("Sans", 12)
+			double Aw = C.text_width Adj
+			double Bw = button_width "−"
+			double Ax = Gx - 24.0 * S - Bw - 10.0 * S - Aw - 10.0 * S - Bw
+			button Ax, 14.0 * S, "−", "adjust", -10, false
+			C.set_font font("Sans", 12)
+			C.set_color SUBTEXT
+			C.write Ax + Bw + 10.0 * S, 23.0 * S, Adj
+			button Ax + Bw + 20.0 * S + Aw, 14.0 * S, "+", "adjust", 10, false
+		}
+		// the course
+		double Y0 = Th + G
+		look.card_at C, 0.0, Y0, W, H - Y0
+		C.clip 0.0, Y0, W, H - Y0
+		double Y = Y0 + 8.0 * S - ListScroll
+		str Part
+		for I in Lessons.length {
+			lesson L = Lessons[I].copy
+			if L.Part != Part {
+				Part = L.Part.copy
+				C.set_font font("Sans Bold", 12)
+				C.set_color SUBTEXT
+				C.write 20.0 * S, Y + 12.0 * S, Part.upper
+				Y += 36.0 * S
+			}
+			double Rh = (double)ROW_H * S
+			if Y + Rh > Y0 && Y < H {
+				draw_lesson_row (int)I, 8.0 * S, Y, W - 16.0 * S, Rh - 6.0 * S, (int)I == Next
+			}
+			Y += Rh
+		}
+		C.unclip
+		// (how far it scrolls)
+		double Most = Y + ListScroll - H + 16.0 * S
+		ListScroll = ListScroll > Most ? (Most > 0.0 ? Most : 0.0) : ListScroll
+	}
+
+	void draw_lesson_row int I, double X, double Y, double W, double H, bool IsNext {
+		lesson L = Lessons[I].copy
+		int Best = best_of I
+		if IsNext {
+			C.set_color FIELD
+			C.fill_round_rectangle X, Y, W, H, look.control_radius
+		}
+		// its number, in a circle: filled once it's passed
+		double R = 16.0 * S
+		bool Passed = (double)Best >= PASS
+		C.set_color Passed ? ACCENT.copy : (IsNext ? CARD.copy : FIELD.copy)
+		C.fill_circle X + 12.0 * S + R, Y + H / 2.0, R
+		C.set_font font("Sans Bold", 13)
+		C.set_color Passed ? ON_ACCENT.copy : TEXT.copy
+		look.write_centered C, X + 12.0 * S + R, Y + H / 2.0 - 9.0 * S, (I + 1).text
+		double Tx = X + 24.0 * S + 2.0 * R
+		C.set_font font("Sans Bold", 14)
+		C.set_color TEXT
+		C.write Tx, Y + H / 2.0 - 20.0 * S, look.fitted(C, L.Title, W - (Tx - X) - 110.0 * S)
+		C.set_font font("Sans", 12)
+		C.set_color SUBTEXT
+		str About = L.By.length > 0 ? L.By + " · " + L.About : L.About.copy
+		C.write Tx, Y + H / 2.0 + 2.0 * S, look.fitted(C, About, W - (Tx - X) - 110.0 * S)
+		// its best, and stars
+		if Best >= 0 {
+			C.set_font font("Sans Bold", 14)
+			C.set_color Passed ? GOOD.copy : TEXT.copy
+			str Sc = Best.text + "%"
+			C.write X + W - 16.0 * S - C.text_width(Sc), Y + H / 2.0 - 20.0 * S, Sc
+			C.set_font font("Sans", 13)
+			C.set_color WARM
+			str St = stars_said Best
+			C.write X + W - 16.0 * S - C.text_width(St), Y + H / 2.0 + 1.0 * S, St
+		}
+		zone_add X, Y, W, H, "open", I
+	}
+
+	// ---- the play page: the top card, the staff, and below it what's heard or how it went
+
+	void draw_play {
+		double W = (double)C.width
+		double H = (double)C.height
+		double G = look.gap
+		double Th = Phone ? 150.0 * S : (double)TOP_H * S
+		look.card_at C, 0.0, 0.0, W, Th
+		draw_controls W, Th
+		double Fh = Phone ? 150.0 * S : 96.0 * S
+		double Sy = Th + G
+		double Sh = H - Sy - G - Fh
+		look.card_at C, 0.0, Sy, W, Sh
+		draw_staff 0.0, Sy, W, Sh
+		look.card_at C, 0.0, H - Fh, W, Fh
+		draw_foot 0.0, H - Fh, W, Fh
+	}
+
+	void draw_controls double W, double Th {
+		lesson L = Lessons[At].copy
+		double Y = 14.0 * S
+		double X = 12.0 * S
+		// back to the lessons
+		X += button(X, Y, "‹", "back", 0, false) + 10.0 * S
+		C.set_font font("Sans Bold", 15)
+		C.set_color TEXT
+		double Room = Phone ? W - X - 16.0 * S : W * 0.3
+		C.write X, Y - 2.0 * S, look.fitted(C, (At + 1).text + ". " + L.Title, Room)
+		C.set_font font("Sans", 12)
+		C.set_color SUBTEXT
+		C.write X, Y + 20.0 * S, look.fitted(C, L.Part, Room)
+		bool Going = State == "counting" || State == "playing"
+		// the tempo, the names, the count-in, a new one, hear it, start
+		double Ry = Phone ? 66.0 * S : Y
+		double Rx = Phone ? 12.0 * S : W * 0.3 + X + 16.0 * S
+		Rx += button(Rx, Ry, "−", "tempo", -4, false) + 4.0 * S
+		C.set_font font("Sans Bold", 14)
+		C.set_color TEXT
+		str Tp = "♩ " + Tempo.text
+		if Ex.Unit == 8 {
+			Tp = "♪ " + Tempo.text
+		}
+		C.write Rx + 4.0 * S, Ry + 8.0 * S, Tp
+		Rx += C.text_width(Tp) + 12.0 * S
+		Rx += button(Rx, Ry, "+", "tempo", 4, false) + 14.0 * S
+		Rx += button(Rx, Ry, "Names", "names", 0, Names) + 8.0 * S
+		str Count = CountBars == 1 ? "Count 1 bar" : "Count 2 bars"
+		if Phone {
+			Count = CountBars == 1 ? "1 bar" : "2 bars"
+		}
+		Rx += button(Rx, Ry, Count, "count", 0, false) + 8.0 * S
+		if Phone {
+			Rx = 12.0 * S
+			Ry += 44.0 * S
+		}
+		Rx += button(Rx, Ry, "New", "new", 0, false) + 8.0 * S
+		Rx += button(Rx, Ry, "Hear it", "hear", 0, false) + 8.0 * S
+		str Go = Going ? "Stop" : (State == "done" ? "Again" : "Start")
+		double Bw = button_width(Go) + 24.0 * S
+		double Bx = Phone ? Rx : W - Bw - 12.0 * S
+		C.set_color Going ? DANGER.copy : ACCENT.copy
+		C.fill_round_rectangle Bx, Ry, Bw, 36.0 * S, look.control_radius
+		C.set_font font("Sans Bold", 14)
+		C.set_color ON_ACCENT
+		look.write_centered C, Bx + Bw / 2.0, Ry + 9.0 * S, Go
+		zone_add Bx, Ry, Bw, 36.0 * S, "go", 0
+	}
+
+	// the music: a staff, its clef, key and time at the left, and the notes
+	// moving past a line as they're to be played (the first notes waiting
+	// at it through the count-in)
+	void draw_staff double X0, double Y0, double W, double H {
+		double Sp = H / 17.0
+		double Most = Phone ? 10.0 * S : 18.0
+		Sp = Sp < 8.0 ? 8.0 : (Sp > Most ? Most : Sp)
+		double Bottom = Y0 + H / 2.0 + 2.0 * Sp + (Names ? -Sp : 0.0)
+		double Left = X0 + 16.0 * S
+		double Right = X0 + W - 16.0 * S
+		C.set_color TEXT
+		C.set_line_width 1.0
+		for I in 5 {
+			double Ly = Bottom - (double)I * Sp
+			C.line Left, Ly, Right, Ly
+		}
+		// the clef, the key, the time
+		double Hx = Left + 0.5 * Sp
+		C.fill_path Hx, Bottom - Sp, Sp, glyph_treble_8vb
+		Hx += 3.2 * Sp
+		list int Places = signature_places Ex.Fifths
+		for P in Places {
+			double Py = Bottom - (double)P * Sp / 2.0
+			accidental Hx, Py, Ex.Fifths > 0 ? 1 : -1, Sp
+			Hx += Ex.Fifths > 0 ? 1.1 * Sp : 0.85 * Sp
+		}
+		Hx += Places.length > 0 ? 0.9 * Sp : 0.3 * Sp
+		C.set_font "Sans Bold " + ((int)(2.3 * Sp)).text
+		double Dw = C.text_width(Ex.Per.text) > C.text_width(Ex.Unit.text) ? C.text_width(Ex.Per.text) : C.text_width(Ex.Unit.text)
+		look.write_centered C, Hx + Dw / 2.0, Bottom - 4.0 * Sp - 0.55 * Sp, Ex.Per.text
+		look.write_centered C, Hx + Dw / 2.0, Bottom - 2.0 * Sp - 0.55 * Sp, Ex.Unit.text
+		Hx += Dw + 1.2 * Sp
+		// the notes, moving
+		double PlayX = Hx + (Phone ? 2.5 : 4.0) * Sp
+		double Shortest = 4.0
+		for N in Ex.Notes {
+			Shortest = N.Beats < Shortest ? N.Beats : Shortest
+		}
+		double PerBeat = Sp * (Shortest < 0.6 ? 5.5 : 4.2) * (Phone ? 0.75 : 1.15)
+		// (in the count-in, the first notes wait at the line, to be read)
+		double Now = State == "done" ? Review : (now_s > 0.0 ? now_s / beat_s : 0.0)
+		C.clip Hx, Y0, Right - Hx + 4.0, H
+		// the line they're played at (through a note head's middle)
+		C.set_color ACCENT
+		C.fill_round_rectangle PlayX + 0.56 * Sp - 2.0, Bottom - 6.0 * Sp, 4.0, 8.0 * Sp, 2.0
+		draw_notes PlayX, Now, PerBeat, Bottom, Sp, Hx, Right
+		C.unclip
+		// the count-in: its beats counted, big
+		if State == "counting" {
+			double Click = click_beats(Ex) * beat_s
+			int Beat = (int)floor((now_s + lead_s) / Click) % Ex.Per + 1
+			C.set_font "Sans Bold " + ((int)(4.0 * Sp)).text
+			C.set_color ACCENT
+			look.write_centered C, X0 + W - 6.0 * Sp, Y0 + 0.6 * Sp, Beat.text
+		}
+	}
+
+	// where a place in the tune (crotchets) is drawn
+	double x_at double PlayX, double Now, double PerBeat, double Beats {
+		return PlayX + (Beats - Now) * PerBeat
+	}
+
+	str color_of int I {
+		if I >= Marks.length {
+			return TEXT.copy
+		}
+		int M = Marks[I]
+		if M == RIGHT {
+			return GOOD.copy
+		}
+		if M == EARLY || M == LATE {
+			return WARM.copy
+		}
+		if M == WRONG || M == MISSED {
+			return DANGER.copy
+		}
+		return TEXT.copy
+	}
+
+	void draw_notes double PlayX, double Now, double PerBeat, double Bottom, double Sp, double Lx, double Rx {
+		list int Alters = key_alters Ex.Fifths
+		list int Held          // (accidentals in this bar: a staff place's sharp or flat)
+		list int HeldPlace
+		int BarNow = -99
+		// bar lines (and the double one at the end)
+		double End = tune_beats Ex
+		double B = Ex.Pickup > 0.0 ? Ex.Pickup : bar_beats(Ex)
+		C.set_color TEXT
+		while B <= End + 0.0001 {
+			double Bx = x_at(PlayX, Now, PerBeat, B) - 1.0 * Sp
+			if Bx > Lx && Bx < Rx + 2.0 * Sp {
+				C.set_line_width 1.2
+				C.line Bx, Bottom, Bx, Bottom - 4.0 * Sp
+				if B > End - 0.0001 {
+					C.fill_rectangle Bx + 0.35 * Sp, Bottom - 4.0 * Sp, 0.45 * Sp, 4.0 * Sp
+				}
+			}
+			B += bar_beats Ex
+		}
+		// beams: runs of quavers in a beat, drawn first; their notes' stems
+		// reach them
+		list double StemEnd
+		list int StemUp
+		for N in Ex.Notes {
+			StemEnd.add 0.0
+			StemUp.add 0
+		}
+		beam_groups PlayX, Now, PerBeat, Bottom, Sp, StemEnd, StemUp
+		for I in Ex.Notes.length {
+			note N = Ex.Notes[I].copy
+			double X = x_at PlayX, Now, PerBeat, N.At
+			int Bar = bar_of Ex, N.At
+			if Bar != BarNow {
+				BarNow = Bar
+				Held.clear
+				HeldPlace.clear
+			}
+			if X < Lx - 6.0 * Sp || X > Rx + 2.0 * Sp {
+				// (off the staff; its accidentals still last the bar)
+				if !N.Rest {
+					hold_accidental N, Alters, Held, HeldPlace
+				}
+				continue
+			}
+			str Ink = color_of((int)I)
+			C.set_color Ink
+			if N.Rest {
+				draw_rest X, N, Bottom, Sp
+				continue
+			}
+			int Place = staff_place N
+			double Y = Bottom - (double)Place * Sp / 2.0
+			// ledger lines
+			C.set_line_width 1.2
+			int L = -2
+			while L >= Place {
+				double Ly = Bottom - (double)L * Sp / 2.0
+				C.line X - 0.4 * Sp, Ly, X + 1.55 * Sp, Ly
+				L -= 2
+			}
+			L = 10
+			while L <= Place {
+				double Ly = Bottom - (double)L * Sp / 2.0
+				C.line X - 0.4 * Sp, Ly, X + 1.55 * Sp, Ly
+				L += 2
+			}
+			// an accidental, if the key and the bar so far don't say it
+			int Want = accidental_needed N, Alters, Held, HeldPlace
+			if Want != 0 {
+				double Aw = Want == 1 ? 1.39 : (Want == -1 ? 0.75 : 0.78)
+				accidental X - (Aw + 0.3) * Sp, Y, Want, Sp
+			}
+			// its head
+			double Base = N.Beats >= 3.99 ? 4.0 : (N.Beats >= 1.99 ? 2.0 : (N.Beats >= 0.99 ? 1.0 : (N.Beats >= 0.49 ? 0.5 : 0.25)))
+			if Base >= 4.0 {
+				C.fill_path X - 0.2 * Sp, Y + 0.52 * Sp, Sp, glyph_whole_head
+			} else if Base >= 2.0 {
+				C.fill_path X, Y + 0.52 * Sp, Sp, glyph_void_head
+			} else {
+				C.fill_path X, Y + 0.52 * Sp, Sp, glyph_black_head
+			}
+			// its dot
+			if Base > 0.0 && N.Beats > Base * 1.25 {
+				double Dy = Place % 2 == 0 ? Y - Sp / 2.0 : Y
+				C.fill_circle X + 1.75 * Sp, Dy, 0.2 * Sp
+			}
+			// its stem (and a single quaver's flag)
+			if Base < 4.0 {
+				bool Up = StemUp[I] != 0 ? StemUp[I] > 0 : Place < 4
+				double Hw = 1.12 * Sp
+				double Sx = Up ? X + Hw - 0.06 * Sp : X + 0.08 * Sp
+				bool Beamed = StemUp[I] != 0
+				double Tip = Beamed ? StemEnd[I] : (Up ? Y - 3.5 * Sp : Y + 3.5 * Sp)
+				// (a note far off the staff: its stem to the middle line)
+				if !Beamed && Up && Tip > Bottom - 2.0 * Sp {
+					Tip = Bottom - 2.0 * Sp
+				} else if !Beamed && !Up && Tip < Bottom - 2.0 * Sp {
+					Tip = Bottom - 2.0 * Sp
+				}
+				C.set_line_width 0.12 * Sp < 1.2 ? 1.2 : 0.12 * Sp
+				C.line Sx, Up ? Y - 0.2 * Sp : Y + 0.2 * Sp, Sx, Tip
+				if Base <= 0.5 && !Beamed {
+					draw_flag Sx, Tip, Sp, Up, Base <= 0.25 ? 2 : 1
+				}
+			}
+			// its name, below
+			if Names {
+				C.set_font "Sans Bold " + ((int)(1.25 * Sp)).text
+				C.set_color I < Marks.length && Marks[I] != PENDING ? Ink.copy : SUBTEXT.copy
+				look.write_centered C, X + 0.56 * Sp, Bottom + 5.0 * Sp, letter_said(N)
+			}
+		}
+	}
+
+	// a sharp (1), flat (-1) or natural (2), its left at X, on the staff place at Y
+	void accidental double X, double Y, int Kind, double Sp {
+		double K = 0.8 * Sp
+		if Kind == 1 {
+			C.fill_path X, Y + 0.684 * K, K, glyph_sharp
+		} else if Kind == -1 {
+			C.fill_path X, Y + 0.43 * K, K, glyph_flat
+		} else {
+			C.fill_path X, Y + 0.37 * K, K, glyph_natural
+		}
+	}
+
+	// 0: no accidental; 1 a sharp, -1 a flat, 2 a natural (and it's held to the bar's end)
+	int accidental_needed const note &N, const list int &Alters, list int &Held, list int &HeldPlace {
+		int Place = staff_place N
+		int Was = Alters[N.Step]
+		for I in HeldPlace.length {
+			if HeldPlace[I] == Place {
+				Was = Held[I]
+			}
+		}
+		hold_accidental N, Alters, Held, HeldPlace
+		if N.Alter == Was {
+			return 0
+		}
+		return N.Alter == 0 ? 2 : N.Alter
+	}
+
+	void hold_accidental const note &N, const list int &Alters, list int &Held, list int &HeldPlace {
+		int Place = staff_place N
+		for I in HeldPlace.length {
+			if HeldPlace[I] == Place {
+				Held[I] = N.Alter
+				return
+			}
+		}
+		if N.Alter != Alters[N.Step] {
+			HeldPlace.add Place
+			Held.add N.Alter
+		}
+	}
+
+	void draw_flag double Sx, double Tip, double Sp, bool Up, int Count {
+		for K in Count {
+			double Ty = Up ? Tip + (double)K * 0.8 * Sp : Tip - (double)K * 0.8 * Sp
+			if Up {
+				C.fill_path Sx, Ty, Sp, "M0 0C0.1 0.9 1.15 1.3 0.95 2.6C0.85 1.9 0.5 1.4 0 1.2Z"
+			} else {
+				C.fill_path Sx, Ty, Sp, "M0 0C0.1 -0.9 1.15 -1.3 0.95 -2.6C0.85 -1.9 0.5 -1.4 0 -1.2Z"
+			}
+		}
+	}
+
+	// quavers (and shorter) beamed in their beats: a crotchet's in simple
+	// time, a dotted crotchet's in 6/8; their stems' ends kept for draw_notes
+	void beam_groups double PlayX, double Now, double PerBeat, double Bottom, double Sp, list double &StemEnd, list int &StemUp {
+		double Group = Ex.Unit == 8 ? 1.5 : 1.0
+		int I = 0
+		while I < (int)Ex.Notes.length {
+			note N = Ex.Notes[I].copy
+			if N.Rest || N.Beats > 0.76 {
+				I++
+				continue
+			}
+			int GroupOf = (int)floor((N.At - Ex.Pickup) / Group + 0.0001)
+			int J = I
+			while J + 1 < (int)Ex.Notes.length && !Ex.Notes[J + 1].Rest && Ex.Notes[J + 1].Beats <= 0.76 && (int)floor((Ex.Notes[J + 1].At - Ex.Pickup) / Group + 0.0001) == GroupOf {
+				J++
+			}
+			if J > I {
+				draw_beam I, J, PlayX, Now, PerBeat, Bottom, Sp, StemEnd, StemUp
+			}
+			I = J + 1
+		}
+	}
+
+	void draw_beam int First, int Last, double PlayX, double Now, double PerBeat, double Bottom, double Sp, list double &StemEnd, list int &StemUp {
+		// up if the notes are mostly below the middle line
+		int Sum = 0
+		int High = -99
+		int Low = 99
+		for I in First to Last {
+			int P = staff_place Ex.Notes[I]
+			Sum += P
+			High = P > High ? P : High
+			Low = P < Low ? P : Low
+		}
+		bool Up = Sum < 4 * (Last - First + 1)
+		double Hw = 1.12 * Sp
+		double Side = Up ? Hw - 0.06 * Sp : 0.08 * Sp
+		double X1 = x_at(PlayX, Now, PerBeat, Ex.Notes[First].At) + Side
+		double X2 = x_at(PlayX, Now, PerBeat, Ex.Notes[Last].At) + Side
+		double Y1 = Bottom - (double)staff_place(Ex.Notes[First]) * Sp / 2.0
+		double Y2 = Bottom - (double)staff_place(Ex.Notes[Last]) * Sp / 2.0
+		// (a gentle slope, at most a space)
+		double Slope = (Y2 - Y1) / 2.0
+		Slope = Slope > Sp ? Sp : (Slope < -Sp ? -Sp : Slope)
+		// (far enough from the furthest note: a stem 3 spaces long at least)
+		double Mid = Up ? Bottom - (double)High * Sp / 2.0 - 3.0 * Sp : Bottom - (double)Low * Sp / 2.0 + 3.0 * Sp
+		double A = Mid - Slope / 2.0
+		double Bb = Mid + Slope / 2.0
+		// (no note nearer the beam than two and a half spaces)
+		for I in First to Last {
+			double X = x_at(PlayX, Now, PerBeat, Ex.Notes[I].At) + Side
+			double F = X2 > X1 ? (X - X1) / (X2 - X1) : 0.0
+			double Ny = Bottom - (double)staff_place(Ex.Notes[I]) * Sp / 2.0
+			double At = A + (Bb - A) * F
+			if Up && At > Ny - 2.5 * Sp {
+				A -= At - (Ny - 2.5 * Sp)
+				Bb -= At - (Ny - 2.5 * Sp)
+			} else if !Up && At < Ny + 2.5 * Sp {
+				A += (Ny + 2.5 * Sp) - At
+				Bb += (Ny + 2.5 * Sp) - At
+			}
+		}
+		for I in First to Last {
+			double X = x_at(PlayX, Now, PerBeat, Ex.Notes[I].At) + Side
+			double F = X2 > X1 ? (X - X1) / (X2 - X1) : 0.0
+			StemEnd[I] = A + (Bb - A) * F
+			StemUp[I] = Up ? 1 : -1
+		}
+		double T = 0.5 * Sp
+		C.set_color color_of(First)
+		list double Corners = {X1, A, X2, Bb, X2, Up ? Bb + T : Bb - T, X1, Up ? A + T : A - T}
+		C.fill_polygon Corners
+		// (semiquavers: a second beam)
+		bool AllShort = true
+		for I in First to Last {
+			if Ex.Notes[I].Beats > 0.26 {
+				AllShort = false
+			}
+		}
+		if AllShort {
+			double D = Up ? 0.8 * Sp : -0.8 * Sp
+			list double Second = {X1, A + D, X2, Bb + D, X2, Up ? Bb + D + T : Bb + D - T, X1, Up ? A + D + T : A + D - T}
+			C.fill_polygon Second
+		}
+	}
+
+	void draw_rest double X, const note &N, double Bottom, double Sp {
+		double Mid = Bottom - 2.0 * Sp
+		if N.Beats >= 3.99 {
+			C.fill_rectangle X, Bottom - 3.0 * Sp, 1.2 * Sp, 0.5 * Sp
+		} else if N.Beats >= 1.99 {
+			C.fill_rectangle X, Mid - 0.5 * Sp, 1.2 * Sp, 0.5 * Sp
+		} else if N.Beats >= 0.99 {
+			C.fill_path X, Mid + 1.92 * Sp, Sp, glyph_quarter_rest
+		} else if N.Beats >= 0.49 {
+			C.fill_path X, Mid + 1.92 * Sp, Sp, glyph_eighth_rest
+		} else {
+			C.fill_path X, Mid + 1.92 * Sp, Sp, glyph_sixteenth_rest
+		}
+		// (dotted)
+		if close_to(N.Beats, 3.0) || close_to(N.Beats, 1.5) || close_to(N.Beats, 0.75) {
+			C.fill_circle X + 1.6 * Sp, Mid - Sp / 2.0, 0.2 * Sp
+		}
+	}
+
+	// under the staff: what's heard, or how it went, or what the lesson's about
+	void draw_foot double X0, double Y0, double W, double H {
+		lesson L = Lessons[At].copy
+		double X = X0 + 20.0 * S
+		double Y = Y0 + 16.0 * S
+		if State == "done" {
+			C.set_font font("Sans Bold", 26)
+			C.set_color (double)Score >= PASS ? GOOD.copy : TEXT.copy
+			str Sc = Score.text + "%"
+			C.write X, Y, Sc
+			double Sw = C.text_width Sc
+			C.set_font font("Sans", 22)
+			C.set_color WARM
+			C.write X + Sw + 12.0 * S, Y + 4.0 * S, stars_said(Score)
+			C.set_font font("Sans", 12)
+			C.set_color SUBTEXT
+			str Said = count_of(RIGHT).text + " right · " + (count_of(EARLY) + count_of(LATE)).text + " early or late · " + count_of(WRONG).text + " wrong · " + count_of(MISSED).text + " missed"
+			C.write X, Y + 40.0 * S, look.fitted(C, Said, W - 40.0 * S)
+			// what next
+			double By = Phone ? Y + 66.0 * S : Y + 6.0 * S
+			double Bx = Phone ? X : X0 + W - 20.0 * S
+			list str Words = {"Again", "New one", "Slower"}
+			list str Whats = {"go", "new", "tempo"}
+			if (double)Score >= PASS && At + 1 < (int)Lessons.length {
+				Words.add "Next lesson"
+				Whats.add "next"
+			}
+			if !Phone {
+				for I in Words.length {
+					Bx -= button_width(Words[I]) + 8.0 * S
+				}
+			}
+			for I in Words.length {
+				Bx += button(Bx, By, Words[I], Whats[I], Whats[I] == "tempo" ? -8 : 0, Whats[I] == "next" || (Whats[I] == "new" && (double)Score >= PASS)) + 8.0 * S
+			}
+			return
+		}
+		if State == "counting" || State == "playing" {
+			C.set_font font("Sans", 12)
+			C.set_color SUBTEXT
+			C.write X, Y, "Hearing"
+			C.set_font font("Sans Bold", 26)
+			C.set_color HeardNow >= 0 ? TEXT.copy : FAINT.copy
+			// (as written: an octave above how it sounds)
+			C.write X, Y + 18.0 * S, HeardNow >= 0 ? key_said(HeardNow + 12) : "–"
+			int Done = 0
+			int Right = 0
+			for M in Marks {
+				if M != PENDING {
+					Done++
+				}
+				if M == RIGHT {
+					Right++
+				}
+			}
+			C.set_font font("Sans", 13)
+			C.set_color SUBTEXT
+			str So = State == "counting" ? "Count in…" : Right.text + " of " + Done.text + " right so far"
+			C.write X + 120.0 * S, Y + 26.0 * S, So
+			return
+		}
+		C.set_font font("Sans Bold", 14)
+		C.set_color TEXT
+		C.write X, Y, look.fitted(C, L.About, W - 40.0 * S)
+		C.set_font font("Sans", 12)
+		C.set_color SUBTEXT
+		int Best = best_of At
+		str Line = Best >= 0 ? "Best: " + Best.text + "% " + stars_said(Best) + " · " : ""
+		Line += "Start: a bar's count-in, then play along. Each note's marked as it passes the line."
+		C.write X, Y + 26.0 * S, look.fitted(C, Line, W - 40.0 * S)
+		if L.Tune.length == 0 {
+			C.write X, Y + 46.0 * S, look.fitted(C, "A new exercise each time (New): read it, don't learn it.", W - 40.0 * S)
+		}
+	}
+
+	// ---- the mouse, a finger, keys
+
+	int zone_at double X, double Y {
+		for I in Zones.length {
+			long J = Zones.length - 1 - I
+			if X >= Zones[J].X && X < Zones[J].X + Zones[J].W && Y >= Zones[J].Y && Y < Zones[J].Y + Zones[J].H {
+				return (int)J
+			}
+		}
+		return -1
+	}
+
+	void clicked {
+		int Z = zone_at((double)C.mouse_x, (double)C.mouse_y)
+		if Z < 0 {
+			return
+		}
+		zone Hit = Zones[Z].copy
+		act Hit.What, Hit.N
+	}
+
+	void act const str &What, int N {
+		if What == "open" {
+			open_lesson N
+		} else if What == "back" {
+			stop_playing
+			Page = "lessons"
+			State = "idle"
+		} else if What == "go" {
+			if State == "counting" || State == "playing" {
+				stop_playing
+				tell "stopped"
+			} else {
+				start_playing
+			}
+		} else if What == "tempo" {
+			set_tempo Tempo + N
+		} else if What == "names" {
+			Names = !Names
+			settings.set "cabstave", "names-" + slug(Lessons[At].Title), Names ? "yes" : "no"
+		} else if What == "count" {
+			CountBars = CountBars == 1 ? 2 : 1
+			settings.set "cabstave", "count-in", CountBars.text
+		} else if What == "new" {
+			stop_playing
+			fresh_exercise true
+		} else if What == "hear" {
+			hear_it
+		} else if What == "next" {
+			open_lesson At + 1
+		} else if What == "adjust" {
+			Adjust = Adjust + N
+			Adjust = Adjust < 0 ? 0 : (Adjust > 400 ? 400 : Adjust)
+			settings.set "cabstave", "adjust", Adjust.text
+		}
+		C.redraw
+	}
+
+	void wheeled {
+		scroll_by -C.wheel_steps * 60.0
+	}
+
+	void panned {
+		scroll_by -C.pan_dy
+		if Page == "play" && State == "done" {
+			review_by -C.pan_dx
+		}
+	}
+
+	void scroll_by double Points {
+		if Page == "lessons" {
+			ListScroll += Points
+			ListScroll = ListScroll < 0.0 ? 0.0 : ListScroll
+			C.redraw
+		} else if State == "done" {
+			review_by Points
+		}
+	}
+
+	// (done: back and forth through it, to see what went wrong)
+	void review_by double Points {
+		Review += Points / 50.0
+		double End = tune_beats Ex
+		Review = Review < 0.0 ? 0.0 : (Review > End ? End : Review)
+		C.redraw
+	}
+
+	void typed {
+		str K = key
+		if K == "escape" {
+			if Page == "play" {
+				act "back", 0
+			}
+			return
+		}
+		if Page != "play" {
+			if K == "enter" || K == "return" {
+				open_lesson next_lesson
+			}
+			return
+		}
+		if K == "space" || K == " " {
+			act "go", 0
+		} else if K == "up" {
+			set_tempo Tempo + 2
+		} else if K == "down" {
+			set_tempo Tempo - 2
+		} else if K == "n" {
+			act "new", 0
+		} else if K == "h" {
+			act "hear", 0
+		} else if K == "left" && State == "done" {
+			review_by -50.0
+		} else if K == "right" && State == "done" {
+			review_by 50.0
+		}
+	}
+}
+
+int main {
+	stave W
+	W.run
+	return 0
+}

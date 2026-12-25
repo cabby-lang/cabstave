@@ -1,0 +1,47 @@
+// played.cby -- a guitar played along with an exercise, made as a sound
+// file, for CabStave's tests to "hear" (CABBY_SOUND_IN): the lesson's
+// exercise (the same seed: the same one CabStave makes), each note
+// plucked on time, after the count-in's silence; or with some notes
+// changed (wrong: every fourth a step higher) or late (late: every third
+// 150 ms after its time).
+//
+//   cabby tests/played.cby LESSON SEED TEMPO OUT.wav [wrong|late]
+use local ../src/music
+use local ../src/sounds
+
+int main int Argc, str Argv[] {
+	int L = Argv[1].to_int
+	long Seed = Argv[2].to_long
+	int Tempo = Argv[3].to_int
+	str Out = Argv[4].copy
+	str How = Argc > 5 ? Argv[5].copy : ""
+	list lesson All = lessons
+	tune T = exercise(All[L], Seed)
+	double Beat = 60.0 / (double)Tempo / click_beats(T)
+	if How == "wrong" {
+		for I in T.Notes.length {
+			if I % 4 == 3 && !T.Notes[I].Rest {
+				T.Notes[I].Step = (T.Notes[I].Step + 1) % 7
+				T.Notes[I].Alter = 0
+			}
+		}
+	}
+	// (late: every third note's start moved, its length kept)
+	if How == "late" {
+		tune Moved = T.copy
+		Moved.Notes.clear
+		for I in T.Notes.length {
+			note N = T.Notes[I].copy
+			if I % 3 == 2 && I > 0 {
+				double By = 0.15 / Beat
+				Moved.Notes[Moved.Notes.length - 1].Beats += By
+				N.Beats -= By
+			}
+			Moved.Notes.add N
+		}
+		place_notes Moved
+		T = Moved.copy
+	}
+	println "played", T.Notes.length, make_sound(Out, T, Beat, 1, false, false, true)
+	return 0
+}

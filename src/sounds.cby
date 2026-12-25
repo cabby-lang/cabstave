@@ -1,0 +1,140 @@
+// sounds.cby -- what CabStave plays, made as a sound file and played by
+// the sound library (so its time is the sound card's, exact): the count-in
+// and the click through an exercise, and the exercise itself played on a
+// plucked string (Hear it), or both.
+
+use math
+use bytes
+use files
+use local music
+
+const double PI = 3.14159265358979
+const int RATE = 44100         // frames a second
+
+// one click into Pcm (16-bit, at RATE), at frame At
+void add_click list int &Pcm, long At, double Hz, double Loud {
+	long Long = (long)RATE * 25 / 1000
+	for I in Long {
+		long F = At + I
+		if F < 0 || F >= Pcm.length {
+			continue
+		}
+		double T = (double)I / (double)RATE
+		double V = sin(2.0 * PI * Hz * T) * exp(-T * 160.0)
+		long S = (long)Pcm[F] + (long)(V * Loud * 26000.0)
+		Pcm[F] = (int)(S > 32767 ? 32767 : (S < -32768 ? -32768 : S))
+	}
+}
+
+// a plucked string (Karplus and Strong's: noise, round and round a delay
+// a period long, softened each time) into Pcm, at frame At, Hz, for
+// Frames frames, faded out at its end
+void add_pluck list int &Pcm, long At, double Hz, long Frames, double Loud, long Seed {
+	int Period = (int)((double)RATE / Hz + 0.5)
+	if Period < 2 {
+		return
+	}
+	list double Ring
+	long R = Seed
+	for I in Period {
+		R = (R * 1103515245 + 12345) % 2147483648
+		Ring.add (double)(R / 65536 % 2000) / 1000.0 - 1.0
+	}
+	int Pos = 0
+	long Fade = (long)RATE / 50
+	for I in Frames {
+		long F = At + I
+		if F >= Pcm.length {
+			break
+		}
+		int Next = (Pos + 1) % Period
+		double V = Ring[Pos]
+		Ring[Pos] = 0.498 * (Ring[Pos] + Ring[Next])
+		Pos = Next
+		double Gain = I > Frames - Fade ? (double)(Frames - I) / (double)Fade : 1.0
+		if F >= 0 {
+			long S = (long)Pcm[F] + (long)(V * Gain * Loud * 20000.0)
+			Pcm[F] = (int)(S > 32767 ? 32767 : (S < -32768 ? -32768 : S))
+		}
+	}
+}
+
+// the frames a number of seconds is
+long frames_of double Seconds {
+	return (long)(Seconds * (double)RATE + 0.5)
+}
+
+// the sound of an exercise, saved as a WAV file at Path: Lead seconds of
+// count-in first (its bars of Per clicks), then the exercise, Beat
+// seconds a crotchet; Count: the count-in clicked (else silent); Clicks:
+// clicked through (the bar's first louder); Tune: its notes played, as
+// they sound (an octave below as written). True if it was saved.
+bool make_sound const str &Path, const tune &T, double Beat, int CountBars, bool Count, bool Clicks, bool Tune {
+	double Click = click_beats(T) * Beat
+	int CountClicks = CountBars * T.Per
+	double Lead = (double)CountClicks * Click
+	double Long = Lead + tune_beats(T) * Beat + 1.0
+	long Frames = frames_of Long
+	list int Pcm
+	for I in Frames {
+		Pcm.add 0
+	}
+	// the count-in
+	for I in (Count ? CountClicks : 0) {
+		add_click Pcm, frames_of((double)I * Click), I % T.Per == 0 ? 2000.0 : 1400.0, I % T.Per == 0 ? 1.0 : 0.75
+	}
+	if Clicks {
+		// (a click each beat, from the pickup's start; the bar's first, higher)
+		double Each = click_beats T
+		double Upto = tune_beats T
+		double BarB = bar_beats T
+		double B = 0.0
+		while B < Upto - 0.0001 {
+			double InBar = B - T.Pickup
+			bool First = fabs(InBar - BarB * floor(InBar / BarB + 0.0001)) < 0.001
+			add_click Pcm, frames_of(Lead + B * Beat), First ? 2000.0 : 1400.0, First ? 0.9 : 0.6
+			B += Each
+		}
+	}
+	if Tune {
+		long Seed = 7
+		for N in T.Notes {
+			if N.Rest {
+				continue
+			}
+			double Hz = 440.0 * pow(2.0, (double)(sounding_key(N) - 69) / 12.0)
+			Seed++
+			add_pluck Pcm, frames_of(Lead + N.At * Beat), Hz, frames_of(N.Beats * Beat * 0.95), 0.8, Seed
+		}
+	}
+	return save_wav Path, Pcm
+}
+
+// 16-bit samples, one channel, saved as a WAV file
+bool save_wav const str &Path, const list int &Pcm {
+	long Frames = Pcm.length
+	bytes Out
+	add_text Out, "RIFF"
+	Out.add_int 36 + Frames * 2
+	add_text Out, "WAVEfmt "
+	Out.add_int 16
+	Out.add_short 1          // PCM
+	Out.add_short 1          // one channel
+	Out.add_int RATE
+	Out.add_int RATE * 2
+	Out.add_short 2
+	Out.add_short 16
+	add_text Out, "data"
+	Out.add_int Frames * 2
+	for V in Pcm {
+		Out.add_short V
+	}
+	files.write_bytes Path, Out
+	return files.exists Path
+}
+
+void add_text bytes &Out, const str &Text {
+	for I in Text.length {
+		Out.add (int)Text[I]
+	}
+}

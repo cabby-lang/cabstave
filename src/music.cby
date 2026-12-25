@@ -1,0 +1,702 @@
+// music.cby -- what CabStave knows of music, without its window: notes as
+// they're written (a letter, an octave, a sharp or flat), tunes written as
+// text, the lessons, the exercises made for them, and how what was played
+// is marked against what was written.
+//
+// A note's length is in crotchets (a crotchet 1, a quaver 0.5, a minim 2),
+// whatever the time; a bar of 6/8 is 3 of them. Guitar music is written an
+// octave above how it sounds (the treble clef with an 8 below), so a
+// written note's key (MIDI's: middle C 60) and the key heard are 12 apart.
+
+use math
+
+// ---- notes
+
+struct note {
+	int Step          // C D E F G A B: 0 to 6
+	int Octave        // middle C's: 4
+	int Alter         // -1 flat, 0, 1 sharp
+	double Beats      // how long, in crotchets
+	bool Rest
+	double At         // where it starts, in crotchets from the start (the pickup's start)
+}
+
+list int step_keys {
+	list int Keys = {0, 2, 4, 5, 7, 9, 11}
+	return Keys
+}
+
+list str step_letters {
+	list str Letters = {"C", "D", "E", "F", "G", "A", "B"}
+	return Letters
+}
+
+// a written note's key: middle C is 60
+int written_key const note &N {
+	list int Keys = step_keys
+	return 12 * (N.Octave + 1) + Keys[N.Step] + N.Alter
+}
+
+// the key a guitar sounds for it: an octave lower
+int sounding_key const note &N {
+	return written_key(N) - 12
+}
+
+// where a note sits on the treble staff, in steps (a line or a space each)
+// up from its bottom line (E4): 0 the bottom line, 1 the space above, 8 the
+// top line, -2 the first line below
+int staff_place const note &N {
+	return N.Step + 7 * N.Octave - (2 + 7 * 4)
+}
+
+// a note's name: "F#4", "Bb3", "C5"
+str note_name const note &N {
+	if N.Rest {
+		return "rest"
+	}
+	list str Letters = step_letters
+	str Sign = N.Alter > 0 ? "#" : (N.Alter < 0 ? "b" : "")
+	return Letters[N.Step] + Sign + N.Octave.text
+}
+
+// a note's name as it's said, without its octave: "F♯", "B♭", "C"
+str letter_said const note &N {
+	list str Letters = step_letters
+	return Letters[N.Step] + (N.Alter > 0 ? "♯" : (N.Alter < 0 ? "♭" : ""))
+}
+
+// a key's name, as a guitarist hears it (sharps): 52 is "E3"
+str key_said int Key {
+	list str Names = {"C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"}
+	int K = Key < 0 ? 0 : Key
+	return Names[K % 12] + (K / 12 - 1).text
+}
+
+// a note read from its name ("F#4", "Bb3", "c5"): false if it isn't one
+bool read_note const str &Name, note &Out {
+	if Name.length < 2 {
+		return false
+	}
+	str L = Name[0 to 0].upper
+	list str Letters = step_letters
+	int Step = -1
+	for I in Letters.length {
+		if Letters[I] == L {
+			Step = (int)I
+		}
+	}
+	if Step < 0 {
+		return false
+	}
+	long At = 1
+	int Alter = 0
+	while At < Name.length && (Name[At] == '#' || Name[At] == 'b') {
+		Alter += Name[At] == '#' ? 1 : -1
+		At++
+	}
+	str Rest = Name[At to]
+	if !Rest.is_int {
+		return false
+	}
+	Out.Step = Step
+	Out.Alter = Alter
+	Out.Octave = Rest.to_int
+	return true
+}
+
+// ---- keys: how many sharps (more than 0) or flats (less than 0)
+
+// a key's sharps or flats from its name: "G" 1, "F" -1, "Em" 1, "D minor" -1
+int key_fifths const str &Name {
+	list str Majors = {"Cb", "Gb", "Db", "Ab", "Eb", "Bb", "F", "C", "G", "D", "A", "E", "B", "F#", "C#"}
+	list str Minors = {"Ab", "Eb", "Bb", "F", "C", "G", "D", "A", "E", "B", "F#", "C#", "G#", "D#", "A#"}
+	str K = Name.replace(" minor", "m").replace " major", ""
+	bool Minor = K.ends_with "m"
+	if Minor {
+		K = K[to K.length - 2]
+	}
+	for I in Majors.length {
+		if (Minor && Minors[I] == K) || (!Minor && Majors[I] == K) {
+			return (int)I - 7
+		}
+	}
+	return 0
+}
+
+// the sharp or flat a key gives each letter (C to B): 0, 1 or -1
+list int key_alters int Fifths {
+	list int Out = {0, 0, 0, 0, 0, 0, 0}
+	list int Sharps = {3, 0, 4, 1, 5, 2, 6}     // F C G D A E B
+	list int Flats = {6, 2, 5, 1, 4, 0, 3}      // B E A D G C F
+	for I in (Fifths > 0 ? Fifths : -Fifths) {
+		if I < 7 {
+			if Fifths > 0 {
+				Out[Sharps[I]] = 1
+			} else {
+				Out[Flats[I]] = -1
+			}
+		}
+	}
+	return Out
+}
+
+// where a key's signature puts each sharp or flat on the treble staff
+// (staff places, as staff_place: F5 is 8)
+list int signature_places int Fifths {
+	list int Sharps = {8, 5, 9, 6, 3, 7, 4}     // F5 C5 G5 D5 A4 E5 B4
+	list int Flats = {4, 7, 3, 6, 2, 5, 1}      // B4 E5 A4 D5 G4 C5 F4
+	list int Out
+	for I in (Fifths > 0 ? Fifths : -Fifths) {
+		if I < 7 {
+			Out.add Fifths > 0 ? Sharps[I] : Flats[I]
+		}
+	}
+	return Out
+}
+
+// ---- a tune: its notes, key and time
+
+struct tune {
+	str Name
+	int Fifths
+	int Per = 4       // beats in a bar (time's top)
+	int Unit = 4      // what a beat is (time's foot: 4 a crotchet, 8 a quaver)
+	double Pickup     // crotchets before the first whole bar (an upbeat)
+	list note Notes
+}
+
+// a bar's length, in crotchets
+double bar_beats const tune &T {
+	return (double)T.Per * 4.0 / (double)T.Unit
+}
+
+// a click's length, in crotchets: a crotchet, or in 6/8 a quaver
+double click_beats const tune &T {
+	return 4.0 / (double)T.Unit
+}
+
+// how long it all is, in crotchets
+double tune_beats const tune &T {
+	if T.Notes.length == 0 {
+		return 0.0
+	}
+	return T.Notes[T.Notes.length - 1].At + T.Notes[T.Notes.length - 1].Beats
+}
+
+// each note's place (At), from the lengths before it
+void place_notes tune &T {
+	double At = 0.0
+	for I in T.Notes.length {
+		T.Notes[I].At = At
+		At += T.Notes[I].Beats
+	}
+}
+
+// a length's letter ("w" a semibreve, "h" a minim, "q" a crotchet, "e" a
+// quaver, "s" a semiquaver; a dot after one: half as long again)
+double length_of const str &Code {
+	double B = 0.0
+	if Code.starts_with "w" {
+		B = 4.0
+	} else if Code.starts_with "h" {
+		B = 2.0
+	} else if Code.starts_with "q" {
+		B = 1.0
+	} else if Code.starts_with "e" {
+		B = 0.5
+	} else if Code.starts_with "s" {
+		B = 0.25
+	}
+	if Code.ends_with "." {
+		B *= 1.5
+	}
+	return B
+}
+
+// a tune written as text: a note's name and its length after a colon
+// ("D5:q G4:e A4 B4"; a length goes on until another's given), "r" a rest,
+// "|" a bar line (only for reading it), and its key, time and upbeat:
+// "key=G time=3/4 pickup=1". Its name is Name.
+tune read_tune const str &Name, const str &Text {
+	tune T
+	T.Name = Name.copy
+	double Length = 1.0
+	for Word in Text.replace("\n", " ").replace("\t", " ").split " " {
+		str W = Word.trim
+		if W.length == 0 || W == "|" {
+			continue
+		}
+		if W.starts_with "key=" {
+			str K = W[4 to]
+			T.Fifths = key_fifths K
+			continue
+		}
+		if W.starts_with "time=" {
+			str Time = W[5 to]
+			list str Parts = Time.split "/"
+			if Parts.length == 2 {
+				T.Per = Parts[0].to_int
+				T.Unit = Parts[1].to_int
+			}
+			continue
+		}
+		if W.starts_with "pickup=" {
+			str P = W[7 to]
+			T.Pickup = P.to_double
+			continue
+		}
+		str Pitch = W.copy
+		long Colon = W.find ":"
+		if Colon >= 0 {
+			Pitch = W[to Colon - 1]
+			str Code = W[Colon + 1 to]
+			double L = length_of Code
+			if L > 0.0 {
+				Length = L
+			}
+		}
+		note N
+		N.Beats = Length
+		if Pitch == "r" {
+			N.Rest = true
+			N.Step = 6
+			N.Octave = 4
+		} else if !read_note(Pitch, N) {
+			continue
+		}
+		T.Notes.add N
+	}
+	place_notes T
+	return T
+}
+
+// a tune as text again, as read_tune reads it
+str tune_text const tune &T {
+	list str Letters = {"s", "e", "e.", "q", "q.", "h", "h.", "w"}
+	list double Lengths = {0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0}
+	str Out
+	for N in T.Notes {
+		str Code = "?"
+		for I in Lengths.length {
+			if fabs(Lengths[I] - N.Beats) < 0.001 {
+				Code = Letters[I].copy
+			}
+		}
+		if Out.length > 0 {
+			Out += " "
+		}
+		Out += (N.Rest ? "r" : note_name(N)) + ":" + Code
+	}
+	return Out
+}
+
+// which bar a place is in (the upbeat's: -1)
+int bar_of const tune &T, double At {
+	double In = At - T.Pickup
+	return (int)floor(In / bar_beats(T) + 0.0001)
+}
+
+// ---- making exercises: a random number each time, from a seed (the same
+// seed: the same exercise)
+
+struct dice {
+	long State
+}
+
+// a number from 0 to Below - 1
+int roll dice &D, int Below {
+	D.State = (D.State * 1103515245 + 12345) % 2147483648
+	if Below <= 1 {
+		return 0
+	}
+	return (int)((D.State / 65536) % (long)Below)
+}
+
+// ---- the lessons
+
+struct lesson {
+	str Part          // the part of the course it's in: "Open strings"
+	str Title
+	str About         // a line: what it teaches
+	str Pitches       // the notes it uses, by name: "E5 B4 G4"
+	str Lengths       // the lengths it uses: "w h q"
+	str Steps         // how far from one note to the next, in staff steps ("1 2": a step, a third); "": any
+	str Key = "C"
+	str Time = "4/4"
+	int Bars = 8
+	int Tempo = 60
+	bool Rests
+	bool Names        // the notes' names under them, at first
+	str Tune          // a real tune, as read_tune reads it (no exercise made)
+	str By            // who wrote it
+}
+
+list lesson lessons {
+	list lesson L
+	// open strings
+	str Open = "Open strings"
+	L.add lesson{.Part = Open.copy, .Title = "The top two strings", .About = "E and B, the two thinnest strings: semibreves and minims", .Pitches = "E5 B4", .Lengths = "w h", .Bars = 4, .Tempo = 60, .Names = true}
+	L.add lesson{.Part = Open.copy, .Title = "The G string", .About = "G joins them: on the second line", .Pitches = "E5 B4 G4", .Lengths = "w h q", .Bars = 6, .Tempo = 60, .Names = true}
+	L.add lesson{.Part = Open.copy, .Title = "The D string", .About = "D, just under the staff", .Pitches = "E5 B4 G4 D4", .Lengths = "h q", .Bars = 8, .Tempo = 60, .Names = true}
+	L.add lesson{.Part = Open.copy, .Title = "The low strings", .About = "A and low E, on lines below the staff", .Pitches = "D4 A3 E3", .Lengths = "w h q", .Bars = 6, .Tempo = 60, .Names = true}
+	L.add lesson{.Part = Open.copy, .Title = "All six strings", .About = "Every open string, crotchets", .Pitches = "E3 A3 D4 G4 B4 E5", .Lengths = "h q", .Bars = 8, .Tempo = 66, .Names = true}
+	// first position
+	str First = "First position"
+	L.add lesson{.Part = First.copy, .Title = "On the E string", .About = "E, F and G on the first string", .Pitches = "E5 F5 G5", .Lengths = "h q", .Steps = "1 2", .Bars = 8, .Tempo = 60, .Names = true}
+	L.add lesson{.Part = First.copy, .Title = "On the B string", .About = "B, C and D, then up to G", .Pitches = "B4 C5 D5 E5 F5 G5", .Lengths = "h q", .Steps = "1", .Bars = 8, .Tempo = 60, .Names = true}
+	L.add lesson{.Part = First.copy, .Title = "On the G string", .About = "G and A", .Pitches = "G4 A4 B4 C5 D5", .Lengths = "h q", .Steps = "1", .Bars = 8, .Tempo = 66, .Names = true}
+	L.add lesson{.Part = First.copy, .Title = "On the D string", .About = "D, E and F", .Pitches = "D4 E4 F4 G4 A4", .Lengths = "h q", .Steps = "1", .Bars = 8, .Tempo = 66, .Names = true}
+	L.add lesson{.Part = First.copy, .Title = "On the A string", .About = "A, B and C: middle C", .Pitches = "A3 B3 C4 D4 E4", .Lengths = "h q", .Steps = "1", .Bars = 8, .Tempo = 66, .Names = true}
+	L.add lesson{.Part = First.copy, .Title = "On the low E string", .About = "E, F and G, below the staff", .Pitches = "E3 F3 G3 A3 B3", .Lengths = "h q", .Steps = "1", .Bars = 8, .Tempo = 66, .Names = true}
+	L.add lesson{.Part = First.copy, .Title = "Up and down the top strings", .About = "Steps from D to G, without the names", .Pitches = "D4 E4 F4 G4 A4 B4 C5 D5 E5 F5 G5", .Lengths = "h q", .Steps = "1", .Bars = 8, .Tempo = 72}
+	L.add lesson{.Part = First.copy, .Title = "All of first position", .About = "Steps from low E to high G", .Pitches = "E3 F3 G3 A3 B3 C4 D4 E4 F4 G4 A4 B4 C5 D5 E5 F5 G5", .Lengths = "h q", .Steps = "1", .Bars = 8, .Tempo = 72}
+	// rhythm
+	str Rhythm = "Rhythm"
+	L.add lesson{.Part = Rhythm.copy, .Title = "Rests", .About = "Crotchet and minim rests: silence, counted", .Pitches = "C4 D4 E4 F4 G4 A4 B4 C5", .Lengths = "h q", .Steps = "1", .Rests = true, .Tempo = 72}
+	L.add lesson{.Part = Rhythm.copy, .Title = "Three beats", .About = "3/4 time, and dotted minims", .Pitches = "C4 D4 E4 F4 G4 A4 B4 C5", .Lengths = "h. h q", .Steps = "1", .Time = "3/4", .Tempo = 72}
+	L.add lesson{.Part = Rhythm.copy, .Title = "Quavers", .About = "Two to a beat", .Pitches = "D4 E4 F4 G4 A4 B4 C5 D5", .Lengths = "q e", .Steps = "1", .Tempo = 60}
+	L.add lesson{.Part = Rhythm.copy, .Title = "Quavers and rests", .About = "Quavers, crotchets, and rests between", .Pitches = "D4 E4 F4 G4 A4 B4 C5 D5", .Lengths = "h q e", .Steps = "1", .Rests = true, .Tempo = 66}
+	L.add lesson{.Part = Rhythm.copy, .Title = "Dotted crotchets", .About = "A dotted crotchet and a quaver", .Pitches = "C4 D4 E4 F4 G4 A4 B4 C5", .Lengths = "q. q e", .Steps = "1", .Tempo = 60}
+	L.add lesson{.Part = Rhythm.copy, .Title = "Two beats", .About = "2/4 time", .Pitches = "C4 D4 E4 F4 G4 A4 B4 C5", .Lengths = "h q e", .Steps = "1 2", .Time = "2/4", .Bars = 12, .Tempo = 72}
+	L.add lesson{.Part = Rhythm.copy, .Title = "Six-eight", .About = "6/8: two beats of three quavers", .Pitches = "D4 E4 F4 G4 A4 B4 C5 D5", .Lengths = "h. q. q e", .Steps = "1", .Time = "6/8", .Tempo = 120}
+	// intervals
+	str Leaps = "Intervals"
+	L.add lesson{.Part = Leaps.copy, .Title = "Thirds", .About = "Skipping a letter: line to line, space to space", .Pitches = "C4 D4 E4 F4 G4 A4 B4 C5 D5 E5", .Lengths = "h q", .Steps = "2", .Tempo = 66}
+	L.add lesson{.Part = Leaps.copy, .Title = "Steps and thirds", .About = "Mixed", .Pitches = "C4 D4 E4 F4 G4 A4 B4 C5 D5 E5 F5 G5", .Lengths = "h q e", .Steps = "1 2", .Tempo = 72}
+	L.add lesson{.Part = Leaps.copy, .Title = "Fourths and fifths", .About = "Wider leaps", .Pitches = "E3 F3 G3 A3 B3 C4 D4 E4 F4 G4 A4 B4 C5 D5 E5", .Lengths = "h q", .Steps = "3 4", .Tempo = 60}
+	L.add lesson{.Part = Leaps.copy, .Title = "Sixths and octaves", .About = "The widest leaps", .Pitches = "E3 F3 G3 A3 B3 C4 D4 E4 F4 G4 A4 B4 C5 D5 E5 F5 G5", .Lengths = "h q", .Steps = "5 7", .Tempo = 60}
+	L.add lesson{.Part = Leaps.copy, .Title = "Any leap", .About = "Steps and leaps together", .Pitches = "E3 F3 G3 A3 B3 C4 D4 E4 F4 G4 A4 B4 C5 D5 E5 F5 G5", .Lengths = "h q e", .Steps = "1 2 3 4 5", .Tempo = 72}
+	// keys
+	str Keys = "Keys"
+	L.add lesson{.Part = Keys.copy, .Title = "G major", .About = "One sharp: every F is F sharp", .Key = "G", .Pitches = "D4 E4 F#4 G4 A4 B4 C5 D5 E5 F#5 G5", .Lengths = "h q e", .Steps = "1 2", .Tempo = 72}
+	L.add lesson{.Part = Keys.copy, .Title = "D major", .About = "Two sharps: F and C", .Key = "D", .Pitches = "D4 E4 F#4 G4 A4 B4 C#5 D5 E5 F#5", .Lengths = "h q e", .Steps = "1 2", .Tempo = 72}
+	L.add lesson{.Part = Keys.copy, .Title = "F major", .About = "One flat: every B is B flat", .Key = "F", .Pitches = "C4 D4 E4 F4 G4 A4 Bb4 C5 D5 E5 F5", .Lengths = "h q e", .Steps = "1 2", .Tempo = 72}
+	L.add lesson{.Part = Keys.copy, .Title = "A major", .About = "Three sharps: F, C and G", .Key = "A", .Pitches = "E4 F#4 G#4 A4 B4 C#5 D5 E5 F#5", .Lengths = "h q e", .Steps = "1 2", .Tempo = 72}
+	L.add lesson{.Part = Keys.copy, .Title = "E minor", .About = "One sharp, its home on E", .Key = "Em", .Pitches = "E3 F#3 G3 A3 B3 C4 D4 E4 F#4 G4 A4 B4", .Lengths = "h q e", .Steps = "1 2", .Tempo = 72}
+	L.add lesson{.Part = Keys.copy, .Title = "Sharps and flats on the way", .About = "Accidentals: a sharp or flat lasts to the bar's end", .Pitches = "C4 D4 Eb4 E4 F4 F#4 G4 G#4 A4 Bb4 B4 C5", .Lengths = "h q", .Steps = "1", .Tempo = 60}
+	// real music
+	str Real = "Real music"
+	L.add lesson{.Part = Real.copy, .Title = "Au clair de la lune", .About = "A French folk song", .By = "Traditional", .Tempo = 80, .Tune = "key=C time=4/4 C4:q C4 C4 D4 | E4:h D4 | C4:q E4 D4 D4 | C4:w | C4:q C4 C4 D4 | E4:h D4 | C4:q E4 D4 D4 | C4:w"}
+	L.add lesson{.Part = Real.copy, .Title = "Twinkle, twinkle", .About = "Ah! vous dirai-je, maman", .By = "Traditional", .Tempo = 90, .Tune = "key=C time=4/4 C4:q C4 G4 G4 | A4 A4 G4:h | F4:q F4 E4 E4 | D4 D4 C4:h | G4:q G4 F4 F4 | E4 E4 D4:h | G4:q G4 F4 F4 | E4 E4 D4:h | C4:q C4 G4 G4 | A4 A4 G4:h | F4:q F4 E4 E4 | D4 D4 C4:h"}
+	L.add lesson{.Part = Real.copy, .Title = "Frère Jacques", .About = "A round: quavers, and a low G", .By = "Traditional", .Tempo = 80, .Tune = "key=C time=4/4 C4:q D4 E4 C4 | C4 D4 E4 C4 | E4 F4 G4:h | E4:q F4 G4:h | G4:e A4 G4 F4 E4:q C4 | G4:e A4 G4 F4 E4:q C4 | C4 G3 C4:h | C4:q G3 C4:h"}
+	L.add lesson{.Part = Real.copy, .Title = "Ode to joy", .About = "From the Ninth Symphony: a dotted crotchet", .By = "Ludwig van Beethoven", .Tempo = 80, .Tune = "key=C time=4/4 E4:q E4 F4 G4 | G4 F4 E4 D4 | C4 C4 D4 E4 | E4:q. D4:e D4:h | E4:q E4 F4 G4 | G4 F4 E4 D4 | C4 C4 D4 E4 | D4:q. C4:e C4:h"}
+	L.add lesson{.Part = Real.copy, .Title = "Jingle bells", .About = "Its chorus", .By = "James Lord Pierpont", .Tempo = 96, .Tune = "key=C time=4/4 E4:q E4 E4:h | E4:q E4 E4:h | E4:q G4 C4:q. D4:e | E4:w | F4:q F4 F4:q. F4:e | F4:q E4 E4 E4:e E4 | E4:q D4 D4 E4 | D4:h G4"}
+	L.add lesson{.Part = Real.copy, .Title = "When the saints", .About = "Starting after a rest", .By = "Traditional", .Tempo = 100, .Tune = "key=C time=4/4 r:q C4 E4 F4 | G4:w | r:q C4 E4 F4 | G4:w | r:q C4 E4 F4 | G4:h E4 | C4 E4 | D4:w"}
+	L.add lesson{.Part = Real.copy, .Title = "Minuet in G", .About = "Its first eight bars: 3/4, quavers, an F sharp", .By = "Christian Petzold", .Tempo = 80, .Tune = "key=G time=3/4 D5:q G4:e A4 B4 C5 | D5:q G4 G4 | E5:q C5:e D5 E5 F#5 | G5:q G4 G4 | C5:q D5:e C5 B4 A4 | B4:q C5:e B4 A4 G4 | F#4:q G4:e A4 B4 G4 | A4:h."}
+	return L
+}
+
+// ---- an exercise for a lesson: its real tune, or one made for it
+
+// the lengths a lesson uses, in crotchets
+list double lesson_lengths const lesson &L {
+	list double Out
+	for Code in L.Lengths.split " " {
+		double B = length_of Code
+		if B > 0.0 {
+			Out.add B
+		}
+	}
+	return Out
+}
+
+// whether a length can start at a place in a bar (a crotchet's place in
+// it: 0 to Bar): on a beat for a crotchet and longer, a minim on the first
+// or third (or in 3/4 on either of the first two), a dotted minim at the
+// start; a dotted crotchet on a beat with room for its quaver after
+bool fits double Len, double Pos, double Bar, bool Compound {
+	if Pos + Len > Bar + 0.0001 {
+		return false
+	}
+	bool OnBeat = fabs(Pos - floor(Pos + 0.0001)) < 0.001
+	if Compound {
+		// (6/8: beats of a dotted crotchet; a crotchet or a quaver inside one)
+		double InBeat = Pos - 1.5 * floor(Pos / 1.5 + 0.0001)
+		if Len >= 1.5 {
+			return InBeat < 0.001 && (Len < 3.0 || Pos < 0.001)
+		}
+		if close_to Len, 1.0 {
+			return InBeat < 0.001
+		}
+		return true
+	}
+	if close_to Len, 0.5 {
+		return true
+	}
+	if close_to Len, 1.5 {
+		return OnBeat && Pos + 2.0 <= Bar + 0.0001
+	}
+	if !OnBeat {
+		return false
+	}
+	if close_to Len, 2.0 {
+		return close_to(Bar, 3.0) ? Pos < 1.5 : ((int)(Pos + 0.0001)) % 2 == 0
+	}
+	if Len >= 3.0 {
+		return Pos < 0.001
+	}
+	return true
+}
+
+// the notes a lesson uses (low to high)
+list note lesson_pitches const lesson &L {
+	list note Out
+	for Name in L.Pitches.split " " {
+		note N
+		if read_note Name, N {
+			// (kept in order, low to high)
+			long At = Out.length
+			for I in Out.length {
+				if At == Out.length && written_key(Out[I]) > written_key(N) {
+					At = I
+				}
+			}
+			Out.insert At, N
+		}
+	}
+	return Out
+}
+
+// the home note nearest the one at Here (its place in Pitches)
+int home_near const list note &Pitches, int HomeStep, int Here {
+	int Best = -1
+	for I in Pitches.length {
+		if Pitches[I].Step == HomeStep && (Best < 0 || abs((int)I - Here) < abs(Best - Here)) {
+			Best = (int)I
+		}
+	}
+	return Best
+}
+
+// a lesson's exercise: its tune, or one made from its notes and lengths
+// (Seed: which one; the same seed, the same exercise)
+tune exercise const lesson &L, long Seed {
+	if L.Tune.length > 0 {
+		return read_tune L.Title, L.Tune
+	}
+	tune T
+	T.Name = L.Title.copy
+	T.Fifths = key_fifths L.Key
+	list str Time = L.Time.split "/"
+	T.Per = Time[0].to_int
+	T.Unit = Time[1].to_int
+	bool Compound = T.Unit == 8
+	double Bar = bar_beats T
+	dice D
+	D.State = Seed % 2147483648
+	if D.State < 0 {
+		D.State = -D.State
+	}
+	roll D, 2
+	list double Lengths = lesson_lengths L
+	list note Pitches = lesson_pitches L
+	list int Steps
+	for S in L.Steps.split " " {
+		if S.is_int {
+			Steps.add S.to_int
+		}
+	}
+	if Pitches.length == 0 || Lengths.length == 0 {
+		return T
+	}
+	// the home note: the key's, nearest the middle of those it uses
+	list int Homes = {0, 4, 1, 5, 2, 6, 3, 0, 4, 1, 5, 2, 6, 3, 0}   // (Cb ... C# majors' letters)
+	int HomeStep = Homes[T.Fifths + 7]
+	if L.Key.ends_with "m" {
+		HomeStep = (HomeStep + 5) % 7
+	}
+	int Here = (int)Pitches.length / 2
+	int Home = home_near Pitches, HomeStep, (int)Pitches.length / 2
+	if Home >= 0 {
+		Here = Home
+	}
+	int Repeats = 0
+	double Force = 0.0     // (the quaver a dotted crotchet, or 6/8's crotchet, needs after it)
+	for B in L.Bars {
+		double Pos = 0.0
+		bool Last = B == L.Bars - 1
+		while Pos < Bar - 0.0001 {
+			// (the last bar: ends on the home note, held to the bar's end)
+			if Last && Pos > 0.0001 && Home >= 0 && Force <= 0.0 {
+				double Left = Bar - Pos
+				bool Can = false
+				for Len in Lengths {
+					if fabs(Len - Left) < 0.001 && fits(Len, Pos, Bar, Compound) {
+						Can = true
+					}
+				}
+				// (or a length that can be written, and is on a beat)
+				list double Written = {1.0, 1.5, 2.0, 3.0, 4.0}
+				for W in Written {
+					if close_to(W, Left) && fits(W, Pos, Bar, Compound) {
+						Can = true
+					}
+				}
+				if Can {
+					Home = home_near Pitches, HomeStep, Here
+					note N = Pitches[Home].copy
+					N.Beats = Left
+					T.Notes.add N
+					Pos = Bar
+					continue
+				}
+			}
+			// a length that fits here
+			list double Can
+			for Len in Lengths {
+				// (the last bar: not all one note, so it can end on the home note)
+				if fits(Len, Pos, Bar, Compound) && !(Last && Home >= 0 && Len >= Bar - 0.0001) {
+					Can.add Len
+				}
+			}
+			if Force > 0.0 {
+				Can.clear
+				Can.add Force
+				Force = 0.0
+			}
+			double Len = Can.length > 0 ? Can[roll(D, (int)Can.length)] : Bar - Pos
+			if Can.length == 0 {
+				// (nothing fits: the home note held, in the last bar; else a
+				// quaver, or what's left)
+				Len = Last ? Bar - Pos : (Bar - Pos >= 0.5 ? 0.5 : Bar - Pos)
+				if Last && Home >= 0 {
+					Home = home_near Pitches, HomeStep, Here
+					Here = Home
+					note N = Pitches[Home].copy
+					N.Beats = Len
+					T.Notes.add N
+					Pos = Bar
+					continue
+				}
+			}
+			// a rest, now and then (never the first note, nor in the last bar)
+			bool Rest = L.Rests && T.Notes.length > 0 && !Last && Len >= 1.0 && Len <= 2.0 && roll(D, 6) == 0
+			// the next note: a step (or leap) from the last, as the lesson allows
+			if !Rest && T.Notes.length > 0 {
+				list int Next
+				for I in Pitches.length {
+					int Far = abs staff_place(Pitches[I]) - staff_place(Pitches[Here])
+					bool Ok = Steps.length == 0 ? (int)I != Here : Steps.contains(Far)
+					// (the same note again, sometimes; not three times running)
+					if (int)I == Here && Repeats < 1 && roll(D, 5) == 0 {
+						Ok = true
+					}
+					if Ok {
+						Next.add (int)I
+					}
+				}
+				if Next.length > 0 {
+					int Was = Here
+					Here = Next[roll(D, (int)Next.length)]
+					Repeats = Here == Was ? Repeats + 1 : 0
+				}
+			}
+			note N = Pitches[Here].copy
+			N.Beats = Len
+			N.Rest = Rest
+			T.Notes.add N
+			Pos += Len
+			// (a dotted crotchet: its quaver next; in 6/8 a crotchet: its quaver)
+			if ((close_to(Len, 1.5) && !Compound) || (close_to(Len, 1.0) && Compound)) && Pos + 0.5 <= Bar + 0.0001 {
+				Force = 0.5
+			}
+		}
+	}
+	place_notes T
+	return T
+}
+
+// ---- what was heard, and marking it
+
+// a note heard: when it began (seconds from the exercise's first beat),
+// and its key (as it sounds)
+struct sounded {
+	double At
+	int Key
+}
+
+// how each note went
+const int PENDING = 0
+const int RIGHT = 1
+const int EARLY = 2
+const int LATE = 3
+const int WRONG = 4
+const int MISSED = 5
+
+const double ON_TIME = 0.1     // seconds either side: on time
+const double NEAR = 0.22       // either side: early or late, but played
+
+// each note marked against what was heard: RIGHT, EARLY, LATE (the right
+// note, a little off its time), WRONG (another note played then), MISSED
+// (nothing), or PENDING (a rest, or not yet come: Now seconds in). Each
+// thing heard counts once. Beat: a crotchet's seconds.
+list int mark const tune &T, const list sounded &Heard, double Beat, double Now {
+	list int Out
+	list bool Used
+	for H in Heard {
+		Used.add false
+	}
+	for N in T.Notes {
+		double At = N.At * Beat
+		double Window = NEAR < N.Beats * Beat * 0.6 ? NEAR : N.Beats * Beat * 0.6
+		if N.Rest || Now < At + Window {
+			Out.add PENDING
+			continue
+		}
+		int Key = sounding_key N
+		int Best = -1
+		int Other = -1
+		for I in Heard.length {
+			if Used[I] {
+				continue
+			}
+			double Off = Heard[I].At - At
+			if Off < -Window || Off > Window {
+				continue
+			}
+			if Heard[I].Key == Key {
+				if Best < 0 || fabs(Off) < fabs(Heard[Best].At - At) {
+					Best = (int)I
+				}
+			} else if Other < 0 {
+				Other = (int)I
+			}
+		}
+		if Best >= 0 {
+			Used[Best] = true
+			double Off = Heard[Best].At - At
+			Out.add fabs(Off) <= ON_TIME ? RIGHT : (Off < 0.0 ? EARLY : LATE)
+		} else if Other >= 0 {
+			Used[Other] = true
+			Out.add WRONG
+		} else {
+			Out.add MISSED
+		}
+	}
+	return Out
+}
+
+// a score out of 100: a right note's worth 1, early or late a half
+int score_of const tune &T, const list int &Marks {
+	double Got = 0.0
+	int Count = 0
+	for I in T.Notes.length {
+		if T.Notes[I].Rest {
+			continue
+		}
+		Count++
+		if I < Marks.length {
+			if Marks[I] == RIGHT {
+				Got += 1.0
+			} else if Marks[I] == EARLY || Marks[I] == LATE {
+				Got += 0.5
+			}
+		}
+	}
+	return Count == 0 ? 0 : (int)floor(Got * 100.0 / (double)Count + 0.5)
+}
+
+// stars for a score: 3 from 95, 2 from 80, 1 from 60
+int stars_for int Score {
+	return Score >= 95 ? 3 : (Score >= 80 ? 2 : (Score >= 60 ? 1 : 0))
+}

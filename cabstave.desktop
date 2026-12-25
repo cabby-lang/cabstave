@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=CabStave
+GenericName=Sight-reading trainer
+Comment=Learn to read music on the guitar, by playing along
+Exec=cabstave
+Icon=cabstave
+Terminal=false
+Categories=AudioVideo;Audio;Music;Education;
+StartupWMClass=cabstave
