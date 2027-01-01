@@ -96,6 +96,17 @@ object stave : gui.window {
 	double QuietFor
 	int HeardNow = -1            // the note heard now (shown)
 
+	// a card's edge: lit on every card while the window has the keys (as
+	// Cabpatch's border would be, round the whole window), plain without
+	str card_edge const {
+		return has_focus ? ACCENT.copy : BORDER.copy
+	}
+
+	// (the keys come or go: its cards drawn again, lit or not)
+	void keys_moved {
+		C.redraw
+	}
+
 	void build {
 		set_title "CabStave"
 		set_size 960, 640
@@ -130,6 +141,7 @@ object stave : gui.window {
 			str L = shell.get "CABSTAVE_LESSON"
 			open_lesson L.to_int
 		}
+		on_focus keys_moved
 	}
 
 	// ---- lessons
@@ -438,11 +450,12 @@ object stave : gui.window {
 	// ---- the lessons' page
 
 	void draw_lessons {
+		str CardEdge = card_edge
 		double W = (double)C.width
 		double H = (double)C.height
 		double G = look.gap
 		double Th = (double)TOP_H * S + (Phone ? 44.0 * S : 0.0)
-		look.card_at C, 0.0, 0.0, W, Th
+		look.card_edged C, 0.0, 0.0, W, Th, CardEdge
 		C.set_font font("Sans Bold", 18)
 		C.set_color TEXT
 		C.write 16.0 * S, 12.0 * S, "CabStave"
@@ -470,7 +483,7 @@ object stave : gui.window {
 		}
 		// the course
 		double Y0 = Th + G
-		look.card_at C, 0.0, Y0, W, H - Y0
+		look.card_edged C, 0.0, Y0, W, H - Y0, CardEdge
 		C.clip 0.0, Y0, W, H - Y0
 		double Y = Y0 + 8.0 * S - ListScroll
 		str Part
@@ -535,18 +548,19 @@ object stave : gui.window {
 	// ---- the play page: the top card, the staff, and below it what's heard or how it went
 
 	void draw_play {
+		str CardEdge = card_edge
 		double W = (double)C.width
 		double H = (double)C.height
 		double G = look.gap
 		double Th = Phone ? 150.0 * S : (double)TOP_H * S
-		look.card_at C, 0.0, 0.0, W, Th
+		look.card_edged C, 0.0, 0.0, W, Th, CardEdge
 		draw_controls W, Th
 		double Fh = Phone ? 150.0 * S : 96.0 * S
 		double Sy = Th + G
 		double Sh = H - Sy - G - Fh
-		look.card_at C, 0.0, Sy, W, Sh
+		look.card_edged C, 0.0, Sy, W, Sh, CardEdge
 		draw_staff 0.0, Sy, W, Sh
-		look.card_at C, 0.0, H - Fh, W, Fh
+		look.card_edged C, 0.0, H - Fh, W, Fh, CardEdge
 		draw_foot 0.0, H - Fh, W, Fh
 	}
 
