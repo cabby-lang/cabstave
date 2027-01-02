@@ -76,7 +76,7 @@ object stave : gui.window {
 
 	// ---- playing along
 	str State = "idle"           // "counting", "playing", "done"
-	moment Started
+	long StartedMs             // when it started, by the window's clock (gui.now_ms: a test script's, in a test)
 	sound.track Track
 	bool HasTrack
 	int Made
@@ -207,7 +207,7 @@ object stave : gui.window {
 		if State == "idle" {
 			return -lead_s
 		}
-		return time.since(Started).seconds - lead_s
+		return (double)(gui.now_ms - StartedMs) / 1000.0 - lead_s
 	}
 
 	// ---- playing along
@@ -237,7 +237,7 @@ object stave : gui.window {
 		Mic = sound.record
 		Mic.keep_only 2.0
 		Listening = true
-		Started = time.now
+		StartedMs = gui.now_ms
 		State = "counting"
 		tell "started " + Tempo.text
 		C.redraw
